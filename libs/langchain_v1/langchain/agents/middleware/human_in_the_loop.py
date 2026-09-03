@@ -38,6 +38,9 @@ class Action(TypedDict):
 class ActionRequest(TypedDict):
     """Represents an action request with a name, args, and description."""
 
+    id: NotRequired[str]
+    """Stable identifier for matching the action to a decision."""
+
     name: str
     """The name of the action being requested."""
 
@@ -77,12 +80,18 @@ class HITLRequest(TypedDict):
 class ApproveDecision(TypedDict):
     """Response when a human approves the action."""
 
+    id: NotRequired[str]
+    """Identifier of the action being approved."""
+
     type: Literal["approve"]
     """The type of response when a human approves the action."""
 
 
 class EditDecision(TypedDict):
     """Response when a human edits the action."""
+
+    id: NotRequired[str]
+    """Identifier of the action being edited."""
 
     type: Literal["edit"]
     """The type of response when a human edits the action."""
@@ -96,6 +105,9 @@ class EditDecision(TypedDict):
 
 class RejectDecision(TypedDict):
     """Response when a human rejects the action."""
+
+    id: NotRequired[str]
+    """Identifier of the action being rejected."""
 
     type: Literal["reject"]
     """The type of response when a human rejects the action."""
@@ -116,6 +128,9 @@ class RespondDecision(TypedDict):
     response. The tool is not executed; instead, a synthetic `ToolMessage` with
     `status="success"` and the provided `message` is returned to the model.
     """
+
+    id: NotRequired[str]
+    """Identifier of the action receiving the response."""
 
     type: Literal["respond"]
     """The type of response when a human responds on behalf of the tool."""
@@ -302,6 +317,8 @@ class HumanInTheLoopMiddleware(AgentMiddleware[StateT, ContextT, ResponseT]):
             args=tool_args,
             description=description,
         )
+        if tool_call["id"] is not None:
+            action_request["id"] = tool_call["id"]
 
         # Create ReviewConfig
         # eventually can get tool information and populate args_schema from there
@@ -368,6 +385,36 @@ class HumanInTheLoopMiddleware(AgentMiddleware[StateT, ContextT, ResponseT]):
             f"Expected one of {allowed_decisions} based on the tool's configuration."
         )
         raise ValueError(msg)
+
+    @staticmethod
+    def _order_decisions(
+        decisions: list[Decision],
+        tool_calls: list[ToolCall],
+    ) -> list[Decision]:
+        """Order ID-based decisions to match their tool calls."""
+        if not any("id" in decision for decision in decisions):
+            return decisions
+
+        decisions_by_id = {decision["id"]: decision for decision in decisions if "id" in decision}
+        tool_call_ids = [tool_call["id"] for tool_call in tool_calls]
+        ordered_tool_call_ids = [
+            tool_call_id for tool_call_id in tool_call_ids if tool_call_id is not None
+        ]
+        if (
+            len(decisions_by_id) != len(decisions)
+            or None in decisions_by_id
+            or len(ordered_tool_call_ids) != len(tool_call_ids)
+            or set(decisions_by_id) != set(ordered_tool_call_ids)
+        ):
+            decision_ids = [decision.get("id") for decision in decisions]
+            msg = (
+                "When any human decision includes an `id`, every decision must include "
+                "a unique `id` matching one interrupted action. "
+                f"Expected {tool_call_ids}, got {decision_ids}."
+            )
+            raise ValueError(msg)
+
+        return [decisions_by_id[tool_call_id] for tool_call_id in ordered_tool_call_ids]
 
     def _should_interrupt(
         self,
@@ -462,6 +509,11 @@ class HumanInTheLoopMiddleware(AgentMiddleware[StateT, ContextT, ResponseT]):
                 f"number of hanging tool calls ({interrupt_count})."
             )
             raise ValueError(msg)
+
+        decisions = self._order_decisions(
+            decisions,
+            [last_ai_msg.tool_calls[idx] for idx in interrupt_indices],
+        )
 
         # Process decisions and rebuild tool calls in original order
         revised_tool_calls: list[ToolCall] = []

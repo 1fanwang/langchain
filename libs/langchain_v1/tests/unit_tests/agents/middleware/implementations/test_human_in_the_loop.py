@@ -284,6 +284,62 @@ def test_human_in_the_loop_middleware_rejected_call_not_executed_and_stays_paire
     _assert_tool_messages_are_paired(final["messages"])
 
 
+def test_human_in_the_loop_middleware_matches_reordered_decisions_by_id() -> None:
+    """Match decisions by ID when a client changes display order."""
+    calls: list[str] = []
+
+    @tool
+    def record(action: str) -> str:
+        """Record an approved action."""
+        calls.append(action)
+        return action
+
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [
+                ToolCall(name="record", args={"action": "delete"}, id="delete-1"),
+                ToolCall(name="record", args={"action": "send"}, id="send-1"),
+            ],
+            [],
+        ]
+    )
+    agent = create_agent(
+        model=model,
+        tools=[record],
+        middleware=[
+            HumanInTheLoopMiddleware(
+                interrupt_on={"record": {"allowed_decisions": ["approve", "reject"]}}
+            )
+        ],
+        checkpointer=InMemorySaver(),
+    )
+    config: Any = {"configurable": {"thread_id": "reordered-decisions"}}
+    interrupted = agent.invoke({"messages": [HumanMessage("Review both actions")]}, config)
+    assert [
+        request["id"] for request in interrupted["__interrupt__"][0].value["action_requests"]
+    ] == ["delete-1", "send-1"]
+
+    final = agent.invoke(
+        Command(
+            resume={
+                "decisions": [
+                    {"id": "send-1", "type": "reject"},
+                    {"id": "delete-1", "type": "approve"},
+                ]
+            }
+        ),
+        config,
+    )
+
+    assert calls == ["delete"]
+    rejected = next(
+        message
+        for message in final["messages"]
+        if isinstance(message, ToolMessage) and message.tool_call_id == "send-1"
+    )
+    assert rejected.status == "error"
+
+
 def test_human_in_the_loop_middleware_single_tool_respond() -> None:
     """Test HumanInTheLoopMiddleware with `respond` decision producing a success ToolMessage."""
     middleware = HumanInTheLoopMiddleware(
@@ -697,6 +753,7 @@ def test_human_in_the_loop_middleware_interrupt_request_structure() -> None:
 
         assert len(captured_request["action_requests"]) == 1
         action_request = captured_request["action_requests"][0]
+        assert action_request["id"] == "1"
         assert action_request["name"] == "test_tool"
         assert action_request["args"] == {"input": "test", "location": "SF"}
         assert "Custom prefix" in action_request["description"]
@@ -800,6 +857,16 @@ def test_human_in_the_loop_middleware_sequence_mismatch() -> None:
                 "Number of human decisions (2) does not match number of hanging tool calls (1)."
             ),
         ),
+    ):
+        middleware.after_model(state, Runtime())
+
+    # Test with an unknown decision ID
+    with (
+        patch(
+            "langchain.agents.middleware.human_in_the_loop.interrupt",
+            return_value={"decisions": [{"id": "other", "type": "approve"}]},
+        ),
+        pytest.raises(ValueError, match="every decision must include a unique `id`"),
     ):
         middleware.after_model(state, Runtime())
 
